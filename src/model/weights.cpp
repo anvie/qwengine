@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -388,7 +389,16 @@ ModelWeights ModelWeights::load(const SafetensorsModel& model, cudaStream_t stre
             throw std::runtime_error("weights: embed_tokens.weight shape/dtype mismatch");
         }
         std::size_t free_vram = 0, total_vram = 0;
+        // QWENGINE_EMBED_VRAM=0 keeps the (vocab x hidden) BF16 table in host-mapped
+        // pinned memory even when VRAM headroom exists. Cost is 1 row (4 KiB) per
+        // decoded token and ~16 MiB per 4096-token prefill chunk over PCIe; it frees
+        // ~0.95 GiB of device memory, which is what lets a second model co-reside.
+        bool embed_host_forced = false;
+        if (const char* env = std::getenv("QWENGINE_EMBED_VRAM")) {
+            embed_host_forced = (std::strcmp(env, "0") == 0);
+        }
         const bool can_vram =
+            !embed_host_forced &&
             (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) &&
             (free_vram >= expect_bytes + (4ull << 30));
         if (can_vram) {
