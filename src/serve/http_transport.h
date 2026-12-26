@@ -87,6 +87,9 @@ void write_openai_error(httplib::Response& response, const ApiError& error);
 // Adds an x-request-id header to /v1/ responses that do not have one.
 void ensure_openai_request_id(const httplib::Request& request, httplib::Response& response);
 
+// Answers a CORS preflight, allowing whichever request headers the browser asks to send.
+void answer_cors_preflight(const httplib::Request& request, httplib::Response& response);
+
 // cpp-httplib invokes the error handler for every response with status >= 400. Only an empty
 // 413 is its own pre-routing payload-limit rejection; application-authored errors are left
 // untouched.

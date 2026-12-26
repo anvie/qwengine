@@ -143,8 +143,7 @@ void HttpServer::register_routes() {
              {"Access-Control-Allow-Headers", "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"},
              {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"}});
         // CORS preflight carries no credentials; answer it without auth.
-        server_.Options(R"(.*)",
-                        [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
+        server_.Options(R"(.*)", answer_cors_preflight);
     }
 
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
