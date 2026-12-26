@@ -340,6 +340,8 @@ AnthropicRequest parse_anthropic_messages_request(const RequestJson& body,
     out.stream = bool_field(body, "stream", false);
     std::string system_text;
     parse_system(body, out.generation, system_text);
+    // Anthropic allows longer tool names than OpenAI's 64 (MCP tools often need them).
+    out.generation.tool_name_max_length = 128;
     parse_tools(body, out.generation);
     parse_tool_choice(body, out.generation);
     parse_messages(body, out.generation);

@@ -396,6 +396,28 @@ void test_prompt_lookup_context_swap() {
     std::cout << "  prompt_lookup context swap ok\n";
 }
 
+// Anthropic tool names may be 128 characters long; MCP names (mcp__server__tool) pass 64.
+void test_anthropic_long_tool_names() {
+    serve::RequestLimits limits;
+    const auto kept = [&](std::size_t length) {
+        const serve::RequestJson body = serve::RequestJson::parse(
+            R"({"max_tokens":16,"messages":[{"role":"user","content":"hi"}],)"
+            R"("tools":[{"name":")" + std::string(length, 'a') + R"(","input_schema":{}}]})");
+        const auto req = serve::parse_anthropic_messages_request(body, limits);
+        const auto semantics =
+            serve::resolve_prompt_semantics(req.generation, serve::ServeOptions{});
+        const auto options =
+            serve::to_request_options(req.generation, serve::ServeOptions{}, semantics);
+        require(options.output.tool_name_max_length == 128, "parser accepts 128-char calls");
+        return req.generation.tools.size();
+    };
+    require(kept(64) == 1, "64-char tool name kept");
+    require(kept(65) == 1, "65-char tool name kept");
+    require(kept(128) == 1, "128-char tool name kept");
+    require(kept(129) == 0, "129-char tool name still left out");
+    std::cout << "  anthropic long tool names ok\n";
+}
+
 void test_anthropic_messages_adapter() {
     serve::RequestLimits limits;
     limits.default_max_tokens = 256;
@@ -732,6 +754,7 @@ int main() {
     test_speculation_controller();
     test_prompt_lookup_suffix_cache();
     test_prompt_lookup_context_swap();
+    test_anthropic_long_tool_names();
     test_anthropic_messages_adapter();
     test_kv_disk_cache_opt_out();
     test_tool_call_parser_recovery();
