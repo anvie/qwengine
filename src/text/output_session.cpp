@@ -122,6 +122,7 @@ struct DecoderState {
     bool in_reasoning              = false;
     bool strip_content_leading     = false;
     bool terminal                  = false;
+    FinishReason finish_reason     = FinishReason::None;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
     std::optional<std::uint32_t> matched_stop_order;
@@ -407,7 +408,10 @@ OutputDecision OutputSession::preview_model(std::span<const TokenId> tokens,
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               ContinuationAction continuation = ContinuationAction::Decode) {
-        if (reason != FinishReason::None) { impl_->preview_semantic.control_pending = false; }
+        if (reason != FinishReason::None) {
+            impl_->preview_semantic.control_pending = false;
+            impl_->preview_state.finish_reason      = reason;
+        }
         impl_->preview_ready = true;
         return OutputDecision{
             .accepted_tokens = count,
@@ -575,7 +579,8 @@ OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_semantic.control_pending = false;
     impl_->preview_output.clear();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
-    impl_->preview_ready = true;
+    impl_->preview_state.finish_reason = reason;
+    impl_->preview_ready               = true;
     return OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
 
@@ -594,7 +599,18 @@ PublishedOutput OutputSession::commit_preview() {
         }
     }
     if (impl_->state.terminal) {
-        ToolCallOutputDecoder::Terminal terminal = impl_->tool_call_output.finish();
+        // Recovering an omitted closing "</tool_call>" at EOF is only safe after natural end of
+        // turn (or an explicit "</tool_call>" stop string), never on length/context truncation or
+        // cancellation where the response may have been cut short.
+        bool allow_unclosed_eof = impl_->state.finish_reason == FinishReason::StopToken;
+        if (!allow_unclosed_eof && impl_->state.finish_reason == FinishReason::StopString &&
+            impl_->state.matched_stop_order &&
+            *impl_->state.matched_stop_order < impl_->policy.strings.size() &&
+            impl_->policy.strings[*impl_->state.matched_stop_order].text == kToolCallClose) {
+            allow_unclosed_eof = true;
+        }
+        ToolCallOutputDecoder::Terminal terminal =
+            impl_->tool_call_output.finish(allow_unclosed_eof);
         impl_->tool_calls                            = std::move(terminal.tool_calls);
         impl_->tool_call_parse                       = terminal.diagnostics;
         if (!terminal.content.empty()) {

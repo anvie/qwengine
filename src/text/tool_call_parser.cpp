@@ -26,6 +26,8 @@ constexpr std::string_view kFunctionOpen  = "<function=";
 constexpr std::string_view kFunctionClose = "</function>";
 constexpr std::string_view kParamOpen     = "<parameter=";
 constexpr std::string_view kParamClose    = "</parameter>";
+constexpr std::string_view kThinkOpen     = "<think>";
+constexpr std::string_view kThinkClose    = "</think>";
 
 struct RawParameter {
     std::string_view name;
@@ -413,30 +415,47 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
 class QwenToolRegionParser {
 public:
     QwenToolRegionParser(std::string_view text, std::size_t max_name_length,
-                         const Contract& contract)
-        : text_(text), max_name_length_(max_name_length), contract_(contract) {}
+                         const Contract& contract, bool allow_unclosed_eof)
+        : text_(text), max_name_length_(max_name_length), contract_(contract),
+          allow_unclosed_eof_(allow_unclosed_eof) {}
 
     FallbackReason parse(std::vector<RawToolCall>& calls) const {
-        std::size_t pos = 0;
+        std::size_t pos             = 0;
+        bool used_recovery          = false;
+        bool skipped_non_structural = false;
         for (;;) {
             skip_format_whitespace(text_, pos);
             if (pos == text_.size()) {
-                return calls.empty() ? FallbackReason::MalformedStructure : FallbackReason::None;
+                if (calls.empty() || (used_recovery && skipped_non_structural)) {
+                    return FallbackReason::MalformedStructure;
+                }
+                return FallbackReason::None;
             }
             if (!starts_with_at(text_, pos, kToolOpen)) {
                 if (calls.empty()) { return FallbackReason::MalformedStructure; }
-                // Stray tokens after a complete call (for example a leaked "</think>" or
-                // "</parameter>") must not discard the calls already parsed. Skip ahead to the
-                // next call block; if none follows, ignore the trailing tokens.
-                const std::size_t next = text_.find(kToolOpen, pos);
-                if (next == std::string_view::npos) { return FallbackReason::None; }
-                pos = next;
+                consume_stray_structural_tags(pos);
+                if (pos == text_.size()) {
+                    return (used_recovery && skipped_non_structural)
+                               ? FallbackReason::MalformedStructure
+                               : FallbackReason::None;
+                }
+                if (!starts_with_at(text_, pos, kToolOpen)) {
+                    if (used_recovery) { return FallbackReason::MalformedStructure; }
+                    // Stray tokens after strictly closed calls (for example a leaked
+                    // "</parameter>") must not discard the calls already parsed. Skip ahead to
+                    // the next call block; if none follows, ignore the trailing tokens.
+                    skipped_non_structural = true;
+                    const std::size_t next = text_.find(kToolOpen, pos);
+                    if (next == std::string_view::npos) { return FallbackReason::None; }
+                    pos = next;
+                }
             }
 
-            RawToolCall call;
-            const FallbackReason failure = parse_tool_call(pos, call);
+            const FallbackReason failure = parse_tool_call(pos, calls, used_recovery);
             if (failure != FallbackReason::None) { return failure; }
-            calls.push_back(std::move(call));
+            if (used_recovery && skipped_non_structural) {
+                return FallbackReason::MalformedStructure;
+            }
         }
     }
 
@@ -447,13 +466,56 @@ private:
         return true;
     }
 
-    FallbackReason parse_tool_call(std::size_t& pos, RawToolCall& call) const {
+    void consume_stray_structural_tags(std::size_t& pos) const {
+        for (;;) {
+            skip_format_whitespace(text_, pos);
+            if (consume(pos, kThinkClose)) { continue; }
+            if (starts_with_at(text_, pos, kThinkOpen)) {
+                std::size_t probe = pos + kThinkOpen.size();
+                skip_format_whitespace(text_, probe);
+                if (consume(probe, kThinkClose)) {
+                    pos = probe;
+                    continue;
+                }
+            }
+            return;
+        }
+    }
+
+    FallbackReason parse_tool_call(std::size_t& pos, std::vector<RawToolCall>& calls,
+                                   bool& used_recovery) const {
         if (!consume(pos, kToolOpen)) { return FallbackReason::MalformedStructure; }
         skip_format_whitespace(text_, pos);
-        const FallbackReason failure = parse_function(pos, call);
-        if (failure != FallbackReason::None) { return failure; }
-        skip_format_whitespace(text_, pos);
-        return consume(pos, kToolClose) ? FallbackReason::None : FallbackReason::MalformedStructure;
+        // Recover from a doubled "<tool_call><tool_call>" before "<function=...>".
+        while (consume(pos, kToolOpen)) {
+            used_recovery = true;
+            skip_format_whitespace(text_, pos);
+        }
+        for (;;) {
+            RawToolCall call;
+            const FallbackReason failure = parse_function(pos, call);
+            if (failure != FallbackReason::None) { return failure; }
+            calls.push_back(std::move(call));
+            skip_format_whitespace(text_, pos);
+            if (consume(pos, kToolClose)) { return FallbackReason::None; }
+
+            // Once "</function>" has explicitly closed the call, accept an omitted outer
+            // "</tool_call>" only for bounded continuations: EOF (when allow_unclosed_eof_ is
+            // true), an immediate "<tool_call>" or "<function=...>", or stray empty/closing think
+            // tags ("<think></think>", "</think>") followed by one of those (or "</tool_call>").
+            // Trailing prose, markdown fences, stray "<parameter=...>", or other unrecognized
+            // tokens fail closed.
+            used_recovery = true;
+            consume_stray_structural_tags(pos);
+            if (consume(pos, kToolClose)) { return FallbackReason::None; }
+            if (pos == text_.size()) {
+                return allow_unclosed_eof_ ? FallbackReason::None
+                                           : FallbackReason::MalformedStructure;
+            }
+            if (starts_with_at(text_, pos, kToolOpen)) { return FallbackReason::None; }
+            if (starts_with_at(text_, pos, kFunctionOpen)) { continue; }
+            return FallbackReason::MalformedStructure;
+        }
     }
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) const {
@@ -546,6 +608,7 @@ private:
     std::string_view text_;
     std::size_t max_name_length_;
     const Contract& contract_;
+    bool allow_unclosed_eof_ = true;
 };
 
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
@@ -608,7 +671,8 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 
 ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
                                                  std::size_t max_tool_name_length,
-                                                 const ToolCallOutputContract& contract) {
+                                                 const ToolCallOutputContract& contract,
+                                                 bool allow_unclosed_eof) {
     const std::size_t first = text.find(kToolOpen);
     if (first == std::string::npos) { return fallback(text); }
 
@@ -618,7 +682,8 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
 
     std::vector<RawToolCall> raw_calls;
     const std::string_view tool_region = std::string_view(text).substr(first);
-    const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract);
+    const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract,
+                                      allow_unclosed_eof);
     const FallbackReason failure = parser.parse(raw_calls);
     if (failure != FallbackReason::None) {
         out.diagnostics.fallback_reason = failure;
@@ -684,13 +749,13 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     return visible;
 }
 
-ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish() {
+ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(bool allow_unclosed_eof) {
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     finished_ = true;
     if (!contract_) { return {}; }
 
-    ParsedToolCallOutput parsed =
-        parse_qwen_tool_call_output(tool_region_, max_tool_name_length_, *contract_);
+    ParsedToolCallOutput parsed = parse_qwen_tool_call_output(
+        tool_region_, max_tool_name_length_, *contract_, allow_unclosed_eof);
     if (saw_tool_marker_ && parsed.is_tool_call_response) {
         trailing_whitespace_.clear();
         tool_region_.clear();
