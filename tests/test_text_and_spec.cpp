@@ -466,7 +466,24 @@ void test_anthropic_messages_adapter() {
         require(threw, "max_tokens=0 should throw 400 ApiException");
     }
 
-    // 4. Empty json_mode stream omits empty text block and emits Anthropic error format cleanly.
+    // 4. A thinking budget of 0 is a 400 too; the output session would refuse it with a 500.
+    {
+        const auto parse = [&](const std::string& budget) {
+            return serve::parse_anthropic_messages_request(
+                serve::RequestJson::parse(R"({"model": "qwen4", "max_tokens": 64,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking": {"type": "enabled", "budget_tokens": )" + budget + "}}"),
+                limits);
+        };
+        int status = 0;
+        try {
+            (void)parse("0");
+        } catch (const serve::ApiException& e) { status = e.error().status; }
+        require(status == 400, "budget_tokens=0 should throw 400 ApiException");
+        require(parse("1").generation.thinking_budget == 1U, "budget_tokens=1 is kept");
+    }
+
+    // 5. Empty json_mode stream omits empty text block and emits Anthropic error format cleanly.
     {
         serve::AnthropicStream s("msg_test", "qwen4", /*json_mode=*/true);
         serve::GenerationOutcome empty_out;
