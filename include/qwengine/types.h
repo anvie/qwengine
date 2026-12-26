@@ -118,6 +118,9 @@ struct EngineOptions {
     std::uint32_t sequence_slots = 1;
     // Max concurrently active interleaved requests (1 = sequential default; >1 = step time-slicing).
     std::uint32_t max_active     = 1;
+    // Sequence slots [sequence_slots - interactive_slots, sequence_slots) reserved for
+    // RequestPriority::Interactive requests (0 = off / shared pool; must be < max_active when > 0).
+    std::uint32_t interactive_slots = 0;
     // Max decode requests per batched target step (1 = no batching; >1 = continuous batching of
     // the --max-active decode-ready requests, at most 8 rows per step).
     std::uint32_t max_batch      = 1;
@@ -212,6 +215,28 @@ struct ThinkingControlOptions {
     std::optional<std::uint32_t> budget;
 };
 
+enum class RequestPriority : std::uint8_t {
+    Normal      = 0,
+    Interactive = 1,
+};
+
+[[nodiscard]] constexpr std::string_view request_priority_name(RequestPriority priority) noexcept {
+    switch (priority) {
+    case RequestPriority::Normal:
+        return "normal";
+    case RequestPriority::Interactive:
+        return "interactive";
+    }
+    return {};
+}
+
+[[nodiscard]] constexpr std::optional<RequestPriority>
+parse_request_priority(std::string_view name) noexcept {
+    if (name == "normal") return RequestPriority::Normal;
+    if (name == "interactive") return RequestPriority::Interactive;
+    return std::nullopt;
+}
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     std::uint32_t requested_output_tokens = 0;
@@ -219,6 +244,9 @@ struct ExecutionOptions {
     // false: never write this request's prompt or reply KV to the disk prefix cache
     // (--kv-cache-dir). RAM/VRAM prefix reuse is unaffected.
     bool allow_disk_cache                 = true;
+    // Interactive requests jump queued Normal requests, prefer --interactive-slots, and
+    // run prefills ahead of background streams without altering allow_disk_cache.
+    RequestPriority priority              = RequestPriority::Normal;
     ThinkingControlOptions thinking;
 };
 

@@ -873,6 +873,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.preserve_thinking         = template_options.preserve_thinking;
     output.generation.chat_template_kwargs_json = template_options.kwargs_json;
     output.generation.kv_disk_cache             = optional_bool(body, "kv_disk_cache", true);
+    output.generation.priority                  = optional_priority(body, "priority");
     return output;
 }
 

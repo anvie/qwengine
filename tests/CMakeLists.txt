@@ -29,6 +29,13 @@ target_link_libraries(test_text_and_spec PRIVATE
   qwengine_serve_protocol)
 add_test(NAME text_and_spec COMMAND test_text_and_spec)
 
+add_executable(test_interactive_fast_lane test_interactive_fast_lane.cpp)
+qwengine_internal_includes(test_interactive_fast_lane)
+target_link_libraries(test_interactive_fast_lane PRIVATE
+  qwengine_text
+  qwengine_serve_protocol)
+add_test(NAME interactive_fast_lane COMMAND test_interactive_fast_lane)
+
 add_executable(test_dflash2 test_dflash2.cu)
 qwengine_internal_includes(test_dflash2)
 target_link_libraries(test_dflash2 PRIVATE
