@@ -166,7 +166,7 @@ struct ModelSamplingDefaults {
     }
 };
 
-// Qwen4-35B-A3B recommended defaults (matching generation_config.json).
+// Qwen4-35B-A3B recommended defaults (thinking: generation_config.json; non-thinking: model card).
 inline constexpr ModelSamplingDefaults kQwen4SamplingDefaults{
     SamplingPreset{1.0F, 20, 0.95F, 0.0F, 0.0F, 0.0F},
     SamplingPreset{0.7F, 20, 0.8F, 0.0F, 1.5F, 0.0F},

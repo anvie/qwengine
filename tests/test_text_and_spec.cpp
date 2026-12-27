@@ -813,8 +813,8 @@ void test_tool_call_parser_recovery() {
     std::cout << "  tool-call parser recovery ok\n";
 }
 
-// <parameter=x>null</parameter> is JSON null even when the schema admits strings; schemas that do
-// not admit strings keep their normalization.
+// <parameter=x>null</parameter> is JSON null when a string-admitting schema also admits null
+// (e.g. Optional[str]); string-only schemas preserve literal "null".
 void test_tool_call_null_argument() {
     const std::vector<std::string> tools{
         R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{)"
@@ -832,8 +832,8 @@ void test_tool_call_null_argument() {
         return out.tool_calls[0].arguments_json;
     };
 
-    require(args("s", "null") == R"({"s":null})", "string schema + null -> JSON null");
-    require(mismatches == 1, "null for a string-only schema counts as a schema mismatch");
+    require(args("s", "null") == R"({"s":"null"})", "string-only schema keeps literal null string");
+    require(mismatches == 0, "literal null string is valid for string-only schema");
     require(args("sn", "null") == R"({"sn":null})", "[string,null] + null -> JSON null");
     require(mismatches == 0, "[string,null] admits null");
     require(args("sa", "null") == R"({"sa":null})", "anyOf string|null + null -> JSON null");
