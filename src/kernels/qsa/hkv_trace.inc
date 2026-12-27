@@ -1,4 +1,10 @@
-// Single-stream diagnostic only. Captured copies and callbacks run on graph replay too.
+// Single-stream diagnostic only. Allocate once before graph capture, live until exit.
+static int* trace_pool = nullptr;
+constexpr int trace_stride = 2048*(2+qsa::kTopBlocks);
+void prepare_hkv_trace() {
+    if (std::getenv("HKV_TRACE") && !trace_pool)
+        CUDA_CHECK(cudaMallocHost(&trace_pool, sizeof(int)*16*trace_stride));
+}
 namespace {
 struct TraceSlot {
     int layer, n;
@@ -22,7 +28,8 @@ void trace_selection(void* key, const int* pos, const int* counts, const int* id
     while (l < 16 && keys[l] && keys[l] != key) ++l;
     if (l == 16 || n > 2048) std::abort();
     keys[l] = key;
-    if (!buffer[l]) CUDA_CHECK(cudaMallocHost(&buffer[l], sizeof(int)*2048*(2+qsa::kTopBlocks)));
+    if (!trace_pool) std::abort();
+    buffer[l] = trace_pool + l*trace_stride;
     auto& slot = slots[l][n];
     if (!slot.data) slot = {l,n,buffer[l]};
     CUDA_CHECK(cudaMemcpyAsync(slot.data, pos, sizeof(int)*n, cudaMemcpyDeviceToHost, s));

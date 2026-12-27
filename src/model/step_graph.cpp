@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <vector>
 
+namespace qwengine::kernels { void prepare_hkv_trace(); }
+
 namespace qwengine::model {
 namespace k = qwengine::kernels;
 
@@ -84,6 +86,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
     in_mapped_    = static_cast<const StepInDev*>(host_.device_ptr());
     out_mapped_   = reinterpret_cast<StepOutDev*>(static_cast<unsigned char*>(host_.device_ptr()) +
                                                 align_up(sizeof(StepInDev)));
+    k::prepare_hkv_trace();
     set_sampling(k::SamplingConfig{});
 }
 
