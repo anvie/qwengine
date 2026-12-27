@@ -215,6 +215,10 @@ void parse_thinking(const Json& body, GenerationRequest& out) {
             out.enable_thinking = true;
             if (t.contains("budget_tokens") && t.at("budget_tokens").is_number_unsigned()) {
                 const auto raw      = t.at("budget_tokens").get<std::uint64_t>();
+                if (raw == 0) {
+                    bad_request("thinking.budget_tokens must be a positive integer",
+                                "thinking.budget_tokens");
+                }
                 out.thinking_budget = static_cast<std::uint32_t>(
                     std::min<std::uint64_t>(raw, std::numeric_limits<std::uint32_t>::max()));
             }
