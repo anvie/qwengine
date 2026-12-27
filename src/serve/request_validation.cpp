@@ -52,6 +52,19 @@ bool optional_bool(const RequestJson& object, const char* key, bool fallback) {
     return object.at(key).get<bool>();
 }
 
+RequestPriority optional_priority(const RequestJson& object, const char* key) {
+    if (!object.contains(key) || object.at(key).is_null()) { return RequestPriority::Normal; }
+    if (!object.at(key).is_string()) {
+        bad_request(std::string(key) + " must be 'normal' or 'interactive'", key);
+    }
+    const std::string raw = object.at(key).get<std::string>();
+    const auto parsed     = qwengine::parse_request_priority(raw);
+    if (!parsed) {
+        bad_request(std::string(key) + " must be 'normal' or 'interactive'", key);
+    }
+    return *parsed;
+}
+
 bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept {
     if (name.empty() || name.size() > maximum_length) { return false; }
     for (const unsigned char character : name) {

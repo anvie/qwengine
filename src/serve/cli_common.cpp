@@ -184,6 +184,12 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
             throw std::invalid_argument("--max-active must be in [1,16]");
         }
         options.max_active = ma;
+    } else if (arg == "--interactive-slots") {
+        const std::uint32_t islots = parse_u32(value("--interactive-slots"), "interactive-slots");
+        if (islots > 16) {
+            throw std::invalid_argument("--interactive-slots must be in [0,16]");
+        }
+        options.interactive_slots = islots;
     } else if (arg == "--max-batch") {
         const std::uint32_t mb = parse_u32(value("--max-batch"), "max-batch");
         if (mb < 1 || mb > 8) {
@@ -259,6 +265,16 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.max_active > options.sequence_slots) {
         throw std::invalid_argument("--max-active cannot exceed --slots");
     }
+    if (options.interactive_slots > 0) {
+        if (options.max_active <= 1) {
+            throw std::invalid_argument("--interactive-slots requires --max-active > 1");
+        }
+        if (options.interactive_slots >= options.max_active) {
+            throw std::invalid_argument(
+                "--interactive-slots must be less than --max-active so normal requests keep at "
+                "least one active slot");
+        }
+    }
     if (options.max_batch < 1 || options.max_batch > 8) {
         throw std::invalid_argument("--max-batch must be in [1,8]");
     }
@@ -293,6 +309,8 @@ std::string engine_flags_usage() {
            "                            slot's KV grows on demand up to --ctx; --ctx auto budgets\n"
            "                            one slot at full context and VRAM admission the rest\n"
            "  --max-active N            max interleaved active requests [1,slots] (default 1)\n"
+           "  --interactive-slots N     slots reserved for priority='interactive' requests\n"
+           "                            [0,max-active-1] (default 0 = shared pool)\n"
            "  --max-batch N             decode up to N active requests in one batched step\n"
            "                            [1,min(8,max-active)] (default 1 = one request per step)\n"
            "  --prefill-share F         with --max-active > 1: once a prompt has prefilled for\n"

@@ -394,6 +394,7 @@ AnthropicRequest parse_anthropic_messages_request(const RequestJson& body,
     out.generation.max_tokens = max_tokens ? *max_tokens : limits.default_max_tokens;
     // Strict: a mistyped opt-out is refused, never read as consent to cache on disk.
     out.generation.kv_disk_cache = optional_bool(body, "kv_disk_cache", true);
+    out.generation.priority      = optional_priority(body, "priority");
     return out;
 }
 

@@ -9,6 +9,7 @@
 #include "qwengine/engine.h"
 
 #include "core/model_dims.h"
+#include "engine/scheduler_policy.h"
 #include "engine/session.h"
 #include "engine/speculation.h"
 #include "model/batch_runner.h"
@@ -487,12 +488,64 @@ private:
                                 const model::KvSpill* spill = nullptr,
                                 std::int32_t* out_disk_pos  = nullptr);
     bool step_prefill(ActiveRequest& ar, bool other_active);
-    // Whether the head of the queue may start now: VRAM admission is not holding it (a held
-    // request waits for an active one to finish, which a solo prefill yielding cannot bring).
+    // Effective count of sequence slots reserved for RequestPriority::Interactive requests.
+    std::uint32_t effective_interactive_slots() const noexcept {
+        const std::size_t max_act = static_cast<std::size_t>(std::min<std::uint32_t>(
+            std::max<std::uint32_t>(1, options.max_active),
+            static_cast<std::uint32_t>(rt_ ? rt_->slot_count() : 1)));
+        return static_cast<std::uint32_t>(engine::reserved_interactive_slots(
+            slot_ctx_.size(), max_act, options.interactive_slots));
+    }
+    // Engine-thread only: computes actual idle-slot availability respecting --interactive-slots
+    // partitioning so Normal requests never attempt admission when Interactive spill occupies
+    // every slot in [0, slot_count - R).
+    engine::SlotAvailability compute_slot_availability(std::size_t active_norm,
+                                                       std::size_t active_inter) const noexcept {
+        const std::size_t max_act = static_cast<std::size_t>(std::min<std::uint32_t>(
+            std::max<std::uint32_t>(1, options.max_active),
+            static_cast<std::uint32_t>(rt_ ? rt_->slot_count() : 1)));
+        const std::uint32_t islots   = effective_interactive_slots();
+        const std::size_t n          = slot_ctx_.size();
+        const std::size_t normal_end = n > islots ? (n - islots) : 0;
+        std::size_t idle_normal      = 0;
+        std::size_t idle_total       = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!slot_ctx_[i].busy) {
+                ++idle_total;
+                if (i < normal_end) ++idle_normal;
+            }
+        }
+        return engine::SlotAvailability{
+            .active_normal      = active_norm,
+            .active_interactive = active_inter,
+            .max_active         = max_act,
+            .interactive_slots  = islots,
+            .idle_normal_slots  = idle_normal,
+            .idle_total_slots   = idle_total,
+        };
+    }
+    // Engine-thread only: checks the exact entry admit_waiting() would pick next, avoiding
+    // PrefillYield thrash when the next eligible entry is already held by VRAM admission.
     bool admittable_waiting() {
         std::lock_guard lock(mu);
-        return !queue.empty() &&
-               (queue.front().get() != admission_logged_ || queue.front()->cancelled.load());
+        if (queue.empty()) return false;
+        std::size_t active_norm  = 0;
+        std::size_t active_inter = 0;
+        for (const auto& req : active_requests) {
+            if (req && req->options.execution.priority == RequestPriority::Interactive) {
+                ++active_inter;
+            } else if (req) {
+                ++active_norm;
+            }
+        }
+        std::vector<RequestPriority> queued_priorities;
+        queued_priorities.reserve(queue.size());
+        for (const auto& q : queue) queued_priorities.push_back(q->options.execution.priority);
+        const auto pick = engine::find_next_admittable_index(
+            queued_priorities, compute_slot_availability(active_norm, active_inter));
+        if (!pick) return false;
+        const auto& next_rq = queue[*pick];
+        return next_rq.get() != admission_logged_ || next_rq->cancelled.load();
     }
     bool step_decode(ActiveRequest& ar);
     // Continuous batching (--max-batch > 1): whether `ar` can take a batched decode step now, and
@@ -732,7 +785,12 @@ void Engine::Impl::enqueue(const std::shared_ptr<RequestState>& request) {
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         if (vram_held_) request->deadline = Clock::time_point::max();
-        queue.push_back(request);
+        std::vector<RequestPriority> queued_priorities;
+        queued_priorities.reserve(queue.size());
+        for (const auto& q : queue) queued_priorities.push_back(q->options.execution.priority);
+        const std::size_t pos =
+            engine::queue_insert_index(queued_priorities, request->options.execution.priority);
+        queue.insert(queue.begin() + static_cast<std::ptrdiff_t>(pos), request);
     }
     cv.notify_all();
 }
@@ -858,8 +916,9 @@ void Engine::Impl::start_runtime() {
         const std::uint32_t max_act =
             std::min<std::uint32_t>(std::max<std::uint32_t>(1, options.max_active),
                                     static_cast<std::uint32_t>(rt_->slot_count()));
-        spdlog::info("enabled {} VRAM-resident sequence slots (Tier-0 prefix cache, max_active={})",
-                     rt_->slot_count(), max_act);
+        spdlog::info("enabled {} VRAM-resident sequence slots (Tier-0 prefix cache, max_active={}, "
+                     "interactive_slots={})",
+                     rt_->slot_count(), max_act, effective_interactive_slots());
         // Serial serving keeps 2.1's single draft step counter across slots; concurrent serving
         // counts per slot and separates the slots' draft streams.
         rt_->set_shared_draft_seq(max_act <= 1);
@@ -1761,7 +1820,13 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     ar->result.timings.prepare_seconds    = rq.preparation.seconds;
     // The slot admission_fits sized the request for; it has left the queue either way.
     const std::int32_t sized_slot = admission_rq_ == &rq ? admission_slot_ : -1;
-    end_queue_hold();
+    if (admission_rq_ == &rq) {
+        admission_rq_   = nullptr;
+        admission_slot_ = -1;
+    }
+    if (admission_logged_ == &rq) {
+        end_queue_hold();
+    }
 
     if (rq.cancelled.load()) {
         ar->result.finish_reason = FinishReason::Cancelled;
@@ -1931,41 +1996,29 @@ std::int32_t Engine::Impl::select_slot(const RequestState& rq) const {
     for (const auto& img : rq.prompt.images) {
         prompt_vision.push_back(VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
     }
-    // Select an idle VRAM-resident slot: deepest live prefix match -> empty -> LRU.
-    std::int32_t chosen    = -1;
-    std::int32_t best_live = 0;
-    if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
-        for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
-            const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
-            if (sc.busy) continue;
+    // Select an idle VRAM-resident slot respecting --interactive-slots partitioning:
+    // deepest live prefix match -> empty -> LRU within the priority's allowed slot range.
+    const bool reuse = rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse;
+    std::vector<engine::SlotCandidate> candidates;
+    candidates.reserve(slot_ctx_.size());
+    for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
+        const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
+        std::int32_t live_i = 0;
+        if (reuse && !sc.busy) {
             const std::size_t lcp_i =
                 engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
-            const std::int32_t live_i = sc.linear->preview_live_reuse(lcp_i, prompt.size());
-            if (live_i > best_live) {
-                best_live = live_i;
-                chosen    = i;
-            }
+            live_i = sc.linear->preview_live_reuse(lcp_i, prompt.size());
         }
+        candidates.push_back(engine::SlotCandidate{
+            .slot       = i,
+            .busy       = sc.busy,
+            .empty      = sc.seq.empty(),
+            .live_reuse = live_i,
+            .last_use   = sc.last_use,
+        });
     }
-    if (chosen < 0) {
-        for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
-            const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
-            if (!sc.busy && sc.seq.empty()) {
-                chosen = i;
-                break;
-            }
-        }
-    }
-    if (chosen < 0) {
-        for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
-            const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
-            if (sc.busy) continue;
-            if (chosen < 0 || sc.last_use < slot_ctx_[static_cast<std::size_t>(chosen)].last_use) {
-                chosen = i;
-            }
-        }
-    }
-    return chosen;
+    return engine::select_slot_from_candidates(candidates, rq.options.execution.priority,
+                                               effective_interactive_slots());
 }
 
 std::vector<std::int32_t> Engine::Impl::idle_grown_slots(std::int32_t exclude) const {
@@ -2119,13 +2172,20 @@ bool Engine::Impl::admission_fits(const RequestState& rq,
     const auto n                = static_cast<std::int64_t>(rq.prompt.token_ids.size());
     if (n == 0 || n >= capacity) return true;  // admit_request rejects it
     const std::int32_t slot = select_slot(rq);
-    if (slot < 0) return true;
+    if (slot < 0) return false;
     // admit_request takes this slot (releasing idle slots below could change select_slot's pick).
     admission_rq_   = &rq;
     admission_slot_ = slot;
     const std::int32_t tokens =
         reserve_tokens_for(n, rq.options.execution.requested_output_tokens, capacity);
-    std::size_t need     = request_growth_bytes(rq, slot, tokens);
+    std::size_t need                 = request_growth_bytes(rq, slot, tokens);
+    const model::ModelState& slot_st = rt_->slot_state(slot);
+    // Zero-growth interactive requests on an un-grown slot fit inside the initial VMM mapping
+    // (<= 4096 tokens, no vision growth) and bypass VRAM wait queues without pinning grown KV.
+    if (rq.options.execution.priority == RequestPriority::Interactive && need == 0 &&
+        slot_st.mapped_tokens() <= slot_st.initial_tokens()) {
+        return true;
+    }
     std::size_t reserved = 0;
     bool vram_waiters    = false;  // active requests waiting for VRAM go first
     for (const auto& a : active) {
@@ -3000,10 +3060,27 @@ void Engine::Impl::run_concurrent() {
                     if (stopping) return false;
                 }
                 if (stopping || active_list.size() >= max_act || queue.empty()) break;
-                next_rq = queue.front();
+                std::size_t active_norm  = 0;
+                std::size_t active_inter = 0;
+                for (const auto& a : active_list) {
+                    if (a->rq->options.execution.priority == RequestPriority::Interactive) {
+                        ++active_inter;
+                    } else {
+                        ++active_norm;
+                    }
+                }
+                std::vector<RequestPriority> queued_priorities;
+                queued_priorities.reserve(queue.size());
+                for (const auto& q : queue) {
+                    queued_priorities.push_back(q->options.execution.priority);
+                }
+                const auto pick = engine::find_next_admittable_index(
+                    queued_priorities, compute_slot_availability(active_norm, active_inter));
+                if (!pick) break;
+                next_rq = queue[*pick];
             }
-            // VRAM admission: the head of the queue waits (FIFO) until it fits. An error there
-            // (a failed device sync while releasing an idle slot's KV) fails the head request;
+            // VRAM admission: the next eligible request waits until it fits. An error there
+            // (a failed device sync while releasing an idle slot's KV) fails that request;
             // the released slots have no sequence left and are reset before they serve again.
             bool fits = false;
             try {
@@ -3011,9 +3088,10 @@ void Engine::Impl::run_concurrent() {
             } catch (...) {
                 {
                     std::lock_guard lock(mu);
-                    if (!queue.empty() && queue.front() == next_rq) queue.pop_front();
+                    const auto it = std::find(queue.begin(), queue.end(), next_rq);
+                    if (it != queue.end()) queue.erase(it);
                 }
-                end_queue_hold();
+                if (admission_logged_ == next_rq.get()) end_queue_hold();
                 spdlog::error("admission failed; the request is dropped");
                 next_rq->fail(std::current_exception());
                 publish_stats();
@@ -3022,8 +3100,9 @@ void Engine::Impl::run_concurrent() {
             if (!fits) break;
             {
                 std::lock_guard lock(mu);
-                if (queue.empty() || queue.front() != next_rq) continue;  // cancelled meanwhile
-                queue.pop_front();
+                const auto it = std::find(queue.begin(), queue.end(), next_rq);
+                if (it == queue.end()) continue;  // cancelled meanwhile
+                queue.erase(it);
             }
             if (!prewarm_paused) {
                 rt_->ple_store().pause_prewarm();
@@ -3050,8 +3129,8 @@ void Engine::Impl::run_concurrent() {
     const bool batching = batch_runner_ != nullptr;
     std::uint64_t round = 0;
     bool round_open     = false;
-    const auto batch_round = [&] {
-        if (active_list.size() < 2) return;
+    const auto batch_round = [&]() -> bool {
+        if (active_list.size() < 2) return false;
         std::vector<ActiveRequest*> ready;
         for (const auto& a : active_list) {
             if (!batch_ready(*a)) continue;
@@ -3064,12 +3143,14 @@ void Engine::Impl::run_concurrent() {
             }
             if (go) ready.push_back(a.get());
         }
+        bool ran_batch_step = false;
         for (std::size_t g0 = 0; g0 + 1 < ready.size(); g0 += max_batch_) {
             const std::size_t n = std::min<std::size_t>(max_batch_, ready.size() - g0);
             if (n < 2) break;  // a leftover single request takes its StepRunner turn
             const std::span<ActiveRequest* const> group(ready.data() + g0, n);
             for (ActiveRequest* a : group) a->batch_round = round;
             step_decode_batch(group);
+            ran_batch_step = true;
         }
         if (std::erase_if(active_list, [](const auto& a) { return a->retired; }) > 0) {
             sync_shared_active();
@@ -3078,6 +3159,7 @@ void Engine::Impl::run_concurrent() {
                 prewarm_paused = false;
             }
         }
+        return ran_batch_step;
     };
 
     // Prefill share: once a prompt has used its burst (prefill_burst_ms of prefill turns), its
@@ -3097,20 +3179,26 @@ void Engine::Impl::run_concurrent() {
     // Burst-spent prefills take the open share gate in turn: the one that took the last turn
     // passes while another such prompt waits (else the first in list order starves the rest).
     const ActiveRequest* shared_last = nullptr;
-    const auto shared_prefill_other  = [&](const ActiveRequest& self) {
+    const auto shared_prefill_other  = [&](const ActiveRequest& self, double burst_s) {
         return std::any_of(active_list.begin(), active_list.end(), [&](const auto& a) {
-            return a.get() != &self && a->phase == ActiveRequest::Phase::Prefill && !a->retired &&
-                   !a->stalled && !a->preempted && !a->rq->cancelled.load() &&
-                   a->result.timings.prefill_seconds >= prefill_burst;
+            return a.get() != &self &&
+                   engine::is_competing_shared_prefill(
+                       a->rq->options.execution.priority, a->phase == ActiveRequest::Phase::Prefill,
+                       !a->retired && !a->stalled && !a->preempted, a->rq->cancelled.load(),
+                       a->result.timings.prefill_seconds, burst_s);
         });
     };
 
-    std::size_t cursor = 0;
+    std::size_t cursor       = 0;
+    std::size_t inter_start  = 0;
+    std::size_t inter_streak = 0;
     for (;;) {
         if (!admit_waiting()) break;
         if (active_list.empty()) {
-            cursor     = 0;
-            round_open = false;
+            cursor       = 0;
+            inter_start  = 0;
+            inter_streak = 0;
+            round_open   = false;
             continue;
         }
 
@@ -3118,57 +3206,98 @@ void Engine::Impl::run_concurrent() {
             cursor     = 0;
             round_open = false;
         }
+        std::vector<engine::ActiveTurnView> turn_views;
+        turn_views.reserve(active_list.size());
+        bool interactive_active = false;
+        bool any_decoding       = false;
+        for (const auto& a : active_list) {
+            const bool runnable     = !a->retired && !a->stalled && !a->preempted;
+            const RequestPriority p = a->rq->options.execution.priority;
+            if (runnable && p == RequestPriority::Interactive) interactive_active = true;
+            if (runnable && a->phase == ActiveRequest::Phase::Decode) any_decoding = true;
+            turn_views.push_back(engine::ActiveTurnView{
+                .priority = p,
+                .prefill  = a->phase == ActiveRequest::Phase::Prefill,
+                .runnable = runnable,
+            });
+        }
+        const engine::TurnPick turn =
+            engine::select_turn(turn_views, cursor, inter_start, inter_streak);
+        const std::size_t step_idx = turn.index;
         if (batching) {
-            if (cursor == 0 && !round_open) {
+            if (cursor == 0 && !round_open && !turn.jumped_interactive) {
                 ++round;
                 round_open = true;
-                batch_round();
+                if (batch_round()) inter_streak = 0;
                 continue;
             }
-            if (active_list[cursor]->batch_round == round) {  // took this round's batched step
-                if (++cursor >= active_list.size()) {
-                    cursor     = 0;
-                    round_open = false;
-                }
+            if (!turn.jumped_interactive && step_idx < cursor) {
+                cursor     = 0;
+                round_open = false;
+                continue;
+            }
+            if (!turn.jumped_interactive &&
+                active_list[step_idx]->batch_round == round) {  // took this round's batched step
+                cursor = (step_idx + 1) % active_list.size();
+                if (cursor == 0) round_open = false;
                 continue;
             }
         }
-        auto& ar               = *active_list[cursor];
-        const bool other_act   = active_list.size() > 1;
-        bool retired           = false;
+        inter_start                = turn.next_inter_start;
+        auto& ar                   = *active_list[step_idx];
+        const bool other_act       = active_list.size() > 1;
+        const bool was_inter_pref  = ar.rq->options.execution.priority == RequestPriority::Interactive &&
+                                     ar.phase == ActiveRequest::Phase::Prefill;
+        bool retired               = false;
+        bool took_step             = false;
+        bool ran_decode            = false;
         try {
             if (!vram_gate(ar, active_list)) {
                 retired = ar.retired;  // waits for VRAM (or was cancelled while preempted)
             } else if (ar.phase == ActiveRequest::Phase::Prefill) {
                 // A cancelled prompt is never throttled: its next turn ends it.
-                const bool shared = prefill_share < 1.0 && other_act && !ar.rq->cancelled.load() &&
-                                    ar.result.timings.prefill_seconds >= prefill_burst;
+                const engine::PrefillPolicy policy = engine::effective_prefill_policy(
+                    ar.rq->options.execution.priority, interactive_active, prefill_share,
+                    prefill_burst);
+                const bool shared = policy.share < 1.0 && other_act && !ar.rq->cancelled.load() &&
+                                    ar.result.timings.prefill_seconds >= policy.burst_s;
                 if (!shared) {
-                    retired = step_prefill(ar, other_act);
-                } else if ((Clock::now() >= prefill_open || !decoding_other(ar)) &&
-                           (&ar != shared_last || !shared_prefill_other(ar))) {
+                    took_step = true;
+                    retired   = step_prefill(ar, other_act);
+                } else if ((Clock::now() >= prefill_open ||
+                            (!decoding_other(ar) && !interactive_active)) &&
+                           (&ar != shared_last || !shared_prefill_other(ar, policy.burst_s))) {
                     shared_last   = &ar;
+                    took_step     = true;
                     const auto t0 = Clock::now();
                     retired       = step_prefill(ar, other_act);
                     const auto t1 = Clock::now();
                     prefill_open  = t1 + std::chrono::duration_cast<Clock::duration>(
-                                            (t1 - t0) * ((1.0 - prefill_share) / prefill_share));
+                                             (t1 - t0) * ((1.0 - policy.share) / policy.share));
                 }  // else: this round's GPU time goes to the decoders (or the other prefill)
             } else {
-                retired = step_decode(ar);
+                took_step  = true;
+                ran_decode = true;
+                retired    = step_decode(ar);
             }
         } catch (...) {
             fail_active(ar, std::current_exception());
             retired = true;
         }
+        inter_streak = engine::next_inter_streak(inter_streak, was_inter_pref, took_step, ran_decode,
+                                                 other_act, any_decoding);
 
         if (retired) {
-            if (shared_last == active_list[cursor].get()) shared_last = nullptr;
-            active_list.erase(active_list.begin() + static_cast<std::ptrdiff_t>(cursor));
+            if (shared_last == active_list[step_idx].get()) shared_last = nullptr;
+            active_list.erase(active_list.begin() + static_cast<std::ptrdiff_t>(step_idx));
             sync_shared_active();
+            if (step_idx < cursor && cursor > 0) --cursor;
+            if (step_idx < inter_start && inter_start > 0) --inter_start;
             if (active_list.empty()) {
-                cursor     = 0;
-                round_open = false;
+                cursor       = 0;
+                inter_start  = 0;
+                inter_streak = 0;
+                round_open   = false;
                 if (prewarm_paused) {
                     rt_->ple_store().resume_prewarm();
                     prewarm_paused = false;
@@ -3177,8 +3306,8 @@ void Engine::Impl::run_concurrent() {
                 cursor     = 0;
                 round_open = false;
             }
-        } else {
-            cursor = (cursor + 1) % active_list.size();
+        } else if (!turn.jumped_interactive) {
+            cursor = (step_idx + 1) % active_list.size();
             if (cursor == 0) round_open = false;
         }
     }

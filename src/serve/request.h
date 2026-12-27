@@ -113,6 +113,8 @@ struct GenerationRequest {
     SamplingParams sampling;
     // Request field "kv_disk_cache": false keeps this request out of --kv-cache-dir.
     bool kv_disk_cache = true;
+    // Optional scheduling hint "priority": "normal" | "interactive".
+    RequestPriority priority = RequestPriority::Normal;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None;
