@@ -5,6 +5,7 @@
 #include "qwengine/types.h"
 #include "serve/anthropic_messages.h"
 #include "serve/cli_common.h"
+#include "serve/http_transport.h"
 #include "serve/openai_chat.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
@@ -907,6 +908,29 @@ void test_mrope_delta_tracking() {
     std::cout << "  mrope delta tracking ok\n";
 }
 
+// --cors: a preflight must allow the headers the browser asks for, such as the SDKs' x-stainless-*.
+void test_cors_preflight_headers() {
+    const std::string fixed = "Authorization, Content-Type";
+    const auto allowed      = [&](const char* requested) {
+        httplib::Request request;
+        if (requested != nullptr) {
+            request.set_header("Access-Control-Request-Headers", requested);
+        }
+        httplib::Response response;
+        response.set_header("Access-Control-Allow-Headers", fixed); // the server's default header
+        serve::answer_cors_preflight(request, response);
+        require(response.status == 204, "preflight answers 204");
+        require(response.get_header_value_count("Access-Control-Allow-Headers") == 1,
+                "one Allow-Headers header");
+        return response.get_header_value("Access-Control-Allow-Headers");
+    };
+    require(allowed("authorization,content-type,x-stainless-os") ==
+                "authorization,content-type,x-stainless-os",
+            "requested headers are allowed");
+    require(allowed(nullptr) == fixed, "default list kept when none are requested");
+    std::cout << "  cors preflight headers ok\n";
+}
+
 // A request can forbid writing its KV to --kv-cache-dir; RAM/VRAM prefix reuse stays on.
 // A mistyped opt-out must be refused, never read as "cache it".
 void test_kv_disk_cache_opt_out() {
@@ -1018,6 +1042,7 @@ int main() {
     test_tool_call_parser_recovery();
     test_tool_call_null_argument();
     test_mrope_delta_tracking();
+    test_cors_preflight_headers();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;

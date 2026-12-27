@@ -112,6 +112,16 @@ void ensure_openai_request_id(const httplib::Request& request, httplib::Response
     }
 }
 
+void answer_cors_preflight(const httplib::Request& request, httplib::Response& response) {
+    // SDKs add their own headers (x-stainless-*), so a fixed list makes the browser block them.
+    const std::string requested = request.get_header_value("Access-Control-Request-Headers");
+    if (!requested.empty()) {
+        response.headers.erase("Access-Control-Allow-Headers");
+        response.set_header("Access-Control-Allow-Headers", requested);
+    }
+    response.status = 204;
+}
+
 httplib::Server::HandlerResponse handle_unrendered_http_error(std::size_t max_request_bytes,
                                                               const httplib::Request& request,
                                                               httplib::Response& response) {
