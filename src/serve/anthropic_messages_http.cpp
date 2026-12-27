@@ -35,6 +35,7 @@ void HttpServer::handle_anthropic_count_tokens(const httplib::Request& req, http
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
+        limits.image_input        = options_.engine.enable_vision;
         const AnthropicRequest request = parse_anthropic_messages_request(parse_json_body(req), limits);
         const int tokens = service_->count_prompt_tokens(request.generation,
                                                          [&req] { return client_disconnected(req); });
@@ -51,6 +52,7 @@ void HttpServer::handle_anthropic_messages(const httplib::Request& req, httplib:
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
+        limits.image_input        = options_.engine.enable_vision;
         request = parse_anthropic_messages_request(parse_json_body(req), limits);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error());

@@ -65,12 +65,37 @@ void add_text_part(ChatTurn& turn, const std::string& text) {
     turn.content.push_back(std::move(part));
 }
 
+// Appends an Anthropic image block with a base64 or url source; false for any other source.
+bool add_image_part(ChatTurn& turn, const Json& block) {
+    if (!block.contains("source") || !block.at("source").is_object()) { return false; }
+    const Json& src        = block.at("source");
+    const std::string kind = str_field(src, "type");
+    ContentPart part;
+    part.type_raw = "image_url";
+    part.is_image = true;
+    if (kind == "base64") {
+        const std::string data = str_field(src, "data");
+        if (data.empty()) { bad_request("image source.data must not be empty", "messages"); }
+        part.image_url =
+            "data:" + str_field(src, "media_type", "image/png") + ";base64," + data;
+    } else if (kind == "url") {
+        part.image_url = str_field(src, "url");
+        if (part.image_url.empty()) {
+            bad_request("image source.url must not be empty", "messages");
+        }
+    } else {
+        return false;
+    }
+    turn.content.push_back(std::move(part));
+    return true;
+}
+
 void parse_system(const Json& body, GenerationRequest& out, std::string& system_text) {
     if (!body.contains("system") || body.at("system").is_null()) { return; }
     system_text = flatten_text(body.at("system"));
 }
 
-void parse_messages(const Json& body, GenerationRequest& out) {
+void parse_messages(const Json& body, const RequestLimits& limits, GenerationRequest& out) {
     if (!body.contains("messages") || !body.at("messages").is_array()) {
         bad_request("messages must be an array", "messages");
     }
@@ -98,43 +123,39 @@ void parse_messages(const Json& body, GenerationRequest& out) {
                         ChatTurn tool;
                         tool.role         = ChatRole::Tool;
                         tool.tool_call_id = str_field(block, "tool_use_id");
-                        std::string text  = block.contains("content") ? flatten_text(block.at("content"))
-                                                                      : std::string();
+                        Json rest = block.contains("content") ? block.at("content") : Json();
+                        ChatTurn images;
+                        if (limits.image_input && rest.is_array()) {
+                            Json others = Json::array();
+                            for (const Json& item : rest) {
+                                // The engine decodes inline data only; a url source would be refused.
+                                const bool inline_image =
+                                    item.is_object() && str_field(item, "type") == "image" &&
+                                    item.contains("source") && item.at("source").is_object() &&
+                                    str_field(item.at("source"), "type") == "base64";
+                                if (!inline_image || !add_image_part(images, item)) {
+                                    others.push_back(item);
+                                }
+                            }
+                            rest = std::move(others);
+                        }
+                        std::string text = flatten_text(rest);
                         if (bool_field(block, "is_error", false)) { text = "Error: " + text; }
-                        add_text_part(tool, text.empty() ? std::string("(no output)") : text);
+                        if (text.empty() && images.content.empty()) { text = "(no output)"; }
+                        add_text_part(tool, text);
+                        for (ContentPart& image : images.content) {
+                            tool.content.push_back(std::move(image));
+                        }
                         out.messages.push_back(std::move(tool));
                     } else if (type == "text") {
                         add_text_part(user, str_field(block, "text"));
                     } else if (type == "image") {
-                        if (block.contains("source") && block.at("source").is_object()) {
-                            const Json& src        = block.at("source");
-                            const std::string kind = str_field(src, "type");
-                            if (kind == "base64") {
-                                const std::string data = str_field(src, "data");
-                                if (data.empty()) {
-                                    bad_request("image source.data must not be empty", "messages");
-                                }
-                                const std::string media = str_field(src, "media_type", "image/png");
-                                ContentPart part;
-                                part.type_raw  = "image_url";
-                                part.is_image  = true;
-                                part.image_url = "data:" + media + ";base64," + data;
-                                user.content.push_back(std::move(part));
-                            } else if (kind == "url") {
-                                const std::string url = str_field(src, "url");
-                                if (url.empty()) {
-                                    bad_request("image source.url must not be empty", "messages");
-                                }
-                                ContentPart part;
-                                part.type_raw  = "image_url";
-                                part.is_image  = true;
-                                part.image_url = url;
-                                user.content.push_back(std::move(part));
-                            } else {
-                                add_text_part(user, "[image omitted: unsupported source type]");
-                            }
-                        } else {
-                            add_text_part(user, "[image omitted: missing source]");
+                        if (!add_image_part(user, block)) {
+                            const bool has_source =
+                                block.contains("source") && block.at("source").is_object();
+                            add_text_part(user, has_source
+                                                    ? "[image omitted: unsupported source type]"
+                                                    : "[image omitted: missing source]");
                         }
                     } else if (type == "document") {
                         add_text_part(user, "[document omitted: this server reads text only]");
@@ -348,7 +369,7 @@ AnthropicRequest parse_anthropic_messages_request(const RequestJson& body,
     out.generation.tool_name_max_length = 128;
     parse_tools(body, out.generation);
     parse_tool_choice(body, out.generation);
-    parse_messages(body, out.generation);
+    parse_messages(body, limits, out.generation);
     parse_sampling(body, out.generation);
     parse_thinking(body, out.generation);
     out.json_schema = parse_json_schema(body);

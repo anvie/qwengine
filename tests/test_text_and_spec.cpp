@@ -970,6 +970,36 @@ void test_kv_disk_cache_opt_out() {
     std::cout << "  kv_disk_cache per-request opt-out ok\n";
 }
 
+// A screenshot or image file read by a tool reaches the model, unless vision is off.
+void test_anthropic_tool_result_images() {
+    const serve::RequestJson body = serve::RequestJson::parse(R"({"max_tokens":16,"messages":[
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+            {"type":"text","text":"shot"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":[
+            {"type":"image","source":{"type":"base64","data":"BBBB"}}]},
+            {"type":"tool_result","tool_use_id":"toolu_3","content":[
+            {"type":"image","source":{"type":"url","url":"http://h/a.png"}}]}]}]})");
+    serve::RequestLimits limits;
+    const auto seen  = serve::parse_anthropic_messages_request(body, limits).generation.messages;
+    const auto& both = seen.at(0).content;
+    require(seen.at(0).role == ChatRole::Tool && both.size() == 2 && both[0].text == "shot" &&
+                both[1].is_image && both[1].image_url == "data:image/png;base64,AAAA",
+            "base64 image kept in the tool turn");
+    require(seen.at(1).content.size() == 1 &&
+                seen.at(1).content[0].image_url == "data:image/png;base64,BBBB",
+            "image-only result needs no (no output) text");
+    require(seen.at(2).content.size() == 1 && !seen.at(2).content[0].is_image,
+            "url source stays a placeholder: the engine does not fetch urls");
+
+    limits.image_input = false; // --no-vision: the engine would refuse the whole request
+    const auto unseen = serve::parse_anthropic_messages_request(body, limits).generation.messages;
+    require(unseen.at(1).content.size() == 1 && !unseen.at(1).content[0].is_image &&
+                unseen.at(1).content[0].text == "[image omitted: this server reads text only]",
+            "placeholder kept without vision");
+    std::cout << "  anthropic tool_result images ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -984,6 +1014,7 @@ int main() {
     test_anthropic_messages_adapter();
     test_tool_render_as_sent();
     test_kv_disk_cache_opt_out();
+    test_anthropic_tool_result_images();
     test_tool_call_parser_recovery();
     test_tool_call_null_argument();
     test_mrope_delta_tracking();
