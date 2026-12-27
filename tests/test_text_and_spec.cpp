@@ -208,6 +208,25 @@ void test_reasoning_effort_and_cli() {
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 
+// Chat completions take a per-request thinking limit; without one the server default stays.
+void test_chat_thinking_budget() {
+    const auto parse = [](const std::string& extra) {
+        const auto body = serve::RequestJson::parse(
+            R"({"model":"m","messages":[{"role":"user","content":"hi"}])" + extra + "}");
+        return serve::parse_chat_completion_request(body, serve::RequestLimits{})
+            .generation.thinking_budget;
+    };
+    require(!parse("").has_value(), "absent: server default");
+    require(!parse(R"(,"thinking_budget":null)").has_value(), "null: server default");
+    require(parse(R"(,"thinking_budget":200)") == 200U, "200 is kept");
+    for (const char* bad : {R"(,"thinking_budget":0)", R"(,"thinking_budget":-1)"}) {
+        bool threw = false;
+        try { (void)parse(bad); } catch (const std::exception&) { threw = true; }
+        require(threw, "a limit below 1 is rejected");
+    }
+    std::cout << "  chat thinking_budget ok\n";
+}
+
 void test_speculation_controller() {
     static_assert(engine::SpeculationController::kMaxWidth == 8);
     static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
@@ -917,6 +936,7 @@ void test_kv_disk_cache_opt_out() {
 int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
+    test_chat_thinking_budget();
     test_speculation_controller();
     test_dflash_reprobe();
     test_prompt_lookup_suffix_cache();
