@@ -817,11 +817,14 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens) {
     return bytes;
 }
 
+#include "hkv_trace.inc"
+
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
                    cudaStream_t stream) {
     if (tokens <= 0) return;
+    if (std::getenv("HKV_TRACE")) trace_selection(cache.k, positions, counts, selected, tokens, stream);
     std::call_once(g_attention_attributes_once, [] {
         const void* kernels[] = {
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::K8V4, true>),
