@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(vision_probe LANGUAGES CXX CUDA)
+find_package(CUDAToolkit REQUIRED)
+add_executable(vision_probe encoder.cu)
+target_compile_features(vision_probe PRIVATE cuda_std_17)
+target_include_directories(vision_probe PRIVATE ../third_party)
+target_link_libraries(vision_probe PRIVATE CUDA::cublas)
