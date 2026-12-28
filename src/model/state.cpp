@@ -4,6 +4,8 @@
 #include "core/model_dims.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <limits>
 #include <stdexcept>
 
@@ -22,6 +24,8 @@ int32_t round_capacity(int32_t tokens) {
 }
 
 struct Layout {
+  int pool = 0;
+  std::size_t staging = 0, routing = 0;
   std::size_t gdn_pool = 0, gdn_records = 0, gdn_control = 0;
   int32_t num_qsa = kQsaCaches;
   std::array<std::size_t, kQsaCaches> kv{}, indexer{};
@@ -40,8 +44,17 @@ Layout layout(const StateOptions& o) {
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
   l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap);
   l.indexer_bytes = kernels::indexer_state_bytes(cap);
+  if (const char* mode = std::getenv("QWE_TIER_POOL")) {
+    const std::string_view m(mode);
+    if (o.kv_format != kernels::QsaKvFormat::K8V8 || o.has_dflash || o.max_context > 250000 ||
+        (m != "16" && m != "24" && m != "32")) throw std::invalid_argument("tier requires K8V8, <=250000, pool 16/24/32, no DFlash");
+    l.pool = std::atoi(mode)*1024;
+    l.staging = off; off = align_up(off + l.kv_bytes);
+    l.routing = off; off = align_up(off + 2*std::size_t(cap) + std::size_t(l.pool));
+  }
   for (int i = 0; i < l.num_qsa; ++i) {
-    l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
+    l.kv[std::size_t(i)] = off;      off = align_up(off + (l.pool && i<kMtpCache ?
+        kernels::qsa_kv_layer_bytes(o.kv_format,l.pool) + std::size_t(l.pool) : l.kv_bytes));
     l.indexer[std::size_t(i)] = off; off = align_up(off + l.indexer_bytes);
   }
   l.ple = off; off = align_up(off + std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2);
@@ -66,7 +79,7 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
   const auto planes = kernels::qsa_kv_planes(options.kv_format, cap);
   std::vector<PositionRegion> regions;
   for (int i = 0; i < l.num_qsa; ++i) {
-    for (const auto& p : planes)
+    if (!l.pool || i>=kMtpCache) for (const auto& p : planes)
       if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
     // Block keys: one 128-wide bf16 row per 4 tokens, after the 16-entry raw-key ring.
     const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
@@ -86,6 +99,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     buffer_.fill(0);
     base_ = static_cast<unsigned char*>(buffer_.p);
   }
+  if (l.pool) cold_ = MappedHostBuffer(l.kv_bytes*kMtpCache);
   auto* base = base_;
   gdn_pool_bytes_ = l.gdn_pool_bytes;
   gdn_pool_ = kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, 1);
@@ -94,7 +108,19 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   num_qsa_caches_ = l.num_qsa;
   for (int i = 0; i < l.num_qsa; ++i) {
     QsaLayerState& q = qsa_[std::size_t(i)];
-    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_);
+    auto* slot = base + l.kv[std::size_t(i)];
+    if (l.pool && i<kMtpCache) {
+      auto* host = static_cast<unsigned char*>(cold_.device_ptr()) + l.kv_bytes*i;
+      q.kv = kernels::qsa_kv_cache_view(options.kv_format, host, capacity_);
+      q.kv.shared_base = base + l.staging;
+      q.kv.pool_base = slot;
+      q.kv.slots = l.pool/4;
+      q.kv.tags = reinterpret_cast<int*>(slot + kernels::qsa_kv_layer_bytes(options.kv_format,l.pool));
+      q.kv.route = reinterpret_cast<int*>(base + l.routing);
+      q.kv.used = q.kv.route + capacity_/4;
+      q.kv.owners = q.kv.used + capacity_/4;
+      CUDA_CHECK(cudaMemset(q.kv.tags,255,l.pool));
+    } else q.kv = kernels::qsa_kv_cache_view(options.kv_format, slot, capacity_);
     auto* ix = base + l.indexer[std::size_t(i)];
     q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(ix + align_up(16 * 128 * 2));
@@ -124,6 +150,7 @@ void ModelState::reset(cudaStream_t stream) {
     at = std::max(at, r.offset + r.bytes);
   }
   if (bytes_ > at) CUDA_CHECK(cudaMemsetAsync(base_ + at, 0, bytes_ - at, stream));
+  for (auto& q : qsa_) if (q.kv.tags) CUDA_CHECK(cudaMemsetAsync(q.kv.tags,255,q.kv.slots*4,stream));
   const kernels::GdnStepControl control{0, 0, 0, 0};
   CUDA_CHECK(cudaMemcpyAsync(gdn_control_, &control, sizeof(control), cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));

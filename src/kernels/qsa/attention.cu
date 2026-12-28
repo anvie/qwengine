@@ -109,6 +109,8 @@ struct KvPlanes {
     const void* v;
     const void* k_scale;
     const void* v_scale;
+    const int* route;
+    const void *pk, *pv, *pks, *pvs;
 };
 
 // Attended key list of one query: dense (all of 0..p) or the selected blocks then the tail.
@@ -178,13 +180,15 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
         // One warp loads the 32 per-key K and V row scales (eliminates 16x redundant scale loads
         // and 8 scale registers per thread).
         if (thread < kChunkKeys) {
-            const int p = pos[thread];
+            int p = pos[thread];
             if (p >= 0) {
+                int slot=cache.route ? cache.route[p/4] : -1;
+                if (slot>=0) p=slot*4+p%4;
                 const int page       = paged_kv_physical_page(p);
                 const int off        = p & kPagedKVPageMask;
                 const std::int64_t si = kv_cache_fp8_scale_index<Geometry>(page, kv_head, off);
-                kscale[thread]       = __half2float(planes_scales[0][si]);
-                vscale[thread]       = __half2float(planes_scales[1][si]);
+                kscale[thread]       = __half2float((slot>=0 ? static_cast<const __half*>(cache.pks) : planes_scales[0])[si]);
+                vscale[thread]       = __half2float((slot>=0 ? static_cast<const __half*>(cache.pvs) : planes_scales[1])[si]);
             } else {
                 kscale[thread] = 0.0f;
                 vscale[thread] = 0.0f;
@@ -197,11 +201,14 @@ __device__ __forceinline__ void load_chunk(const KvPlanes& cache, int kv_head, c
                 const int idx  = thread + j * kThreads;
                 const int key  = idx / kParts;
                 const int part = idx % kParts;
-                const int p    = pos[key];
+                int p = pos[key];
                 if (p >= 0) {
+                    int slot=cache.route ? cache.route[p/4] : -1;
+                    if (slot>=0) p=slot*4+p%4;
+                    const auto* plane=slot>=0 ? static_cast<const uint8_t*>(operand ? cache.pv : cache.pk) : planes_codes[operand];
                     const int page = paged_kv_physical_page(p);
                     const int off  = p & kPagedKVPageMask;
-                    codes[operand][j]  = load_vec<int4>(planes_codes[operand] +
+                    codes[operand][j]  = load_vec<int4>(plane +
                                                         kv_cache_fp8_code_index<Geometry>(page, kv_head, part * 16, off));
                 } else {
                     codes[operand][j]  = make_int4(0, 0, 0, 0);
@@ -750,7 +757,9 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
             const int32_t* positions, const int32_t* selected, const int32_t* counts,
             int32_t tokens, int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out,
             cudaStream_t stream) {
-    const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale};
+    QsaKvCache pool{};
+    if (cache.pool_base) pool=qsa_kv_cache_view(cache.format,cache.pool_base,cache.slots*4);
+    const KvPlanes planes{cache.k, cache.v, cache.k_scale, cache.v_scale,cache.route,pool.k,pool.v,pool.k_scale,pool.v_scale};
     const dim3 grid(static_cast<unsigned>(splits), qsa::kKvHeads, static_cast<unsigned>(tokens));
     if (splits > 1) {
         CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, true>, grid, dim3(kThreads),
@@ -818,6 +827,7 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens) {
 }
 
 #include "hkv_trace.inc"
+#include "tier.inc"
 
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
@@ -854,7 +864,23 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
         launch<QsaKvFormat::K8V4>(cache, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream);
     } else if (cache.format == QsaKvFormat::K8V8) {
-        launch<QsaKvFormat::K8V8>(cache, q, qkv, positions, selected, counts, tokens, splits,
+        auto view=cache;
+        if (cache.shared_base) {
+            view=qsa_kv_cache_view(cache.format,cache.shared_base,cache.capacity_tokens);
+            if (tokens>16) {
+                CUDA_CHECK(cudaMemsetAsync(cache.tags,255,cache.slots*4,stream));
+                stage_prefix<<<cache.capacity_tokens/16,128,0,stream>>>(cache,view,positions,tokens);
+            } else {
+                auto pool=qsa_kv_cache_view(cache.format,cache.pool_base,cache.slots*4);
+                CUDA_CHECK(cudaMemsetAsync(cache.owners,255,cache.slots*4,stream));
+                invalidate<<<1,32,0,stream>>>(cache.tags,cache.slots,positions,tokens);
+                plan_blocks<<<dim3(5,tokens),128,0,stream>>>(cache.owners,cache.tags,cache.slots,positions,selected,counts,cache.used);
+                gather_blocks<<<dim3(129,tokens),128,0,stream>>>(cache,view,pool,positions,selected,counts);
+                view.route=cache.route; view.pool_base=cache.pool_base; view.slots=cache.slots;
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+        launch<QsaKvFormat::K8V8>(view, q, qkv, positions, selected, counts, tokens, splits,
                                   part_o, part_ml, out, stream);
     } else {
         launch<QsaKvFormat::BF16>(cache, q, qkv, positions, selected, counts, tokens, splits,

@@ -3,6 +3,7 @@
 // Persistent per-sequence device state: GDN recurrent/conv state and verify records, the QSA
 // paged KV caches and indexer state (12 main layers + the MTP layer), and the PLE conv state.
 #include "core/arena.h"
+#include "core/host_memory.h"
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/qsa/qsa.h"
@@ -97,6 +98,7 @@ class ModelState {
   StateOptions options_;
   int32_t capacity_ = 0;
   int32_t num_qsa_caches_ = kQsaCaches;
+  MappedHostBuffer cold_;
   DeviceBuffer buffer_;  // when the state owns its memory
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;

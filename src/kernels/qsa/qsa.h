@@ -62,6 +62,9 @@ struct QsaKvCache {
     void* v = nullptr;
     void* k_scale = nullptr;
     void* v_scale = nullptr;
+    void *shared_base = nullptr, *pool_base = nullptr;
+    int *tags = nullptr, *owners = nullptr, *route = nullptr, *used = nullptr;
+    int slots = 0;
 };
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
