@@ -1,5 +1,5 @@
 // Modified for qwengine from cinference:src/ops/kernel/rope.cuh @ 383e5db. See NOTICE.
-// Only the text 1-D rotation is kept; the frequency table is HF's float32 table (rope_freq.h).
+// Static-image mRoPE changes angles only; the frequency table is HF's float32 table (rope_freq.h).
 #pragma once
 
 #include "kernels/qsa/rope_freq.h"
@@ -50,11 +50,21 @@ static __device__ __constant__ std::uint32_t kQsaRopeInvFreqDevice[kQsaRopePairs
     kQsaRopeInvFreqBits[30], kQsaRopeInvFreqBits[31],
 };
 
+// One engine per device. Keep KV addresses and causal masks in physical token space.
+static __device__ __constant__ int3 image_grid;
+static __device__ __forceinline__ int rope_position(int p,int f){
+    const int3 g=image_grid;
+    if(!g.y || p<g.x)return p;
+    const int i=p-g.x;
+    if(i>=g.y*g.z)return p-g.y*g.z+max(g.y,g.z);
+    // Qwen4 interleaved [11,11,10] for a single frame.
+    return g.x+(f%3==1 ? i/g.z : f%3==2 ? i%g.z : 0);
+}
 // HF angle: float(position) * inv_freq rounded once to float, then exact-rounded sin/cos.
-__device__ __forceinline__ void qsa_rope_sincos(std::int32_t position, int frequency, float* sine,
+static __device__ __forceinline__ void qsa_rope_sincos(std::int32_t position, int frequency, float* sine,
                                                 float* cosine) {
     const float angle =
-        __fmul_rn(static_cast<float>(position), __uint_as_float(kQsaRopeInvFreqDevice[frequency]));
+        __fmul_rn(static_cast<float>(rope_position(position,frequency)), __uint_as_float(kQsaRopeInvFreqDevice[frequency]));
     sincosf(angle, sine, cosine);
 }
 

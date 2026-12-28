@@ -3,8 +3,10 @@
 struct Image {
  int h=0,w=0;
  std::vector<B> patches;
- explicit Image(const char* file){
-  std::ifstream f(file,std::ios::binary);f.read((char*)&h,4);f.read((char*)&w,4);
+ explicit Image(const char* file){std::ifstream f(file,std::ios::binary); read(f);}
+ explicit Image(std::istream& f){read(f);}
+ void read(std::istream& f){
+  f.read((char*)&h,4);f.read((char*)&w,4);
   check(f && h>=2 && w>=2 && h<=2048 && w<=2048 && !(h%2 || w%2) && h*w<=4096 && h*w>=256,"invalid grid");
   std::vector<unsigned char> pixels(h*w*768);
   check(bool(f.read((char*)pixels.data(),pixels.size())) && f.peek()==EOF,"invalid pixel length");

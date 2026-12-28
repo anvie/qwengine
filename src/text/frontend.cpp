@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <stdexcept>
 
@@ -266,8 +267,40 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     RenderedChat rendered      = impl_->render(input, control);
     const auto rendered_at     = Clock::now();
     result.starts_in_reasoning = rendered.starts_in_reasoning;
+    if(!input.image_rgb.empty()){
+        auto invalid=[](){throw RequestError(RequestErrorKind::InvalidRequest,"invalid image grid or placeholder");};
+        int h=0,w=0;
+        if(input.image_rgb.size()<8)invalid();
+        std::memcpy(&h,input.image_rgb.data(),4);std::memcpy(&w,input.image_rgb.data()+4,4);
+        if(h<2 || w<2 || h>2048 || w>2048 || h%2 || w%2 || h*w<256 || h*w>4096 ||
+           input.image_rgb.size()!=8u+768u*h*w)invalid();
+        result.image_h=h/2;result.image_w=w/2;result.image_rgb=std::move(input.image_rgb);
+        result.allow_prefix_reuse=false;
+        constexpr std::string_view marker="<|vision_start|><|image_pad|><|vision_end|>";
+        auto start=rendered.text.find(marker);
+        if(start==std::string::npos || rendered.text.find(marker,start+1)!=std::string::npos)invalid();
+        const auto end=start+marker.size();
+        std::vector<ByteSpan> spans;
+        for(auto span:rendered.literal_spans){
+            if(span.end<=start || span.begin>=end) spans.push_back(span);
+            else {
+                if(span.begin<start)spans.push_back({span.begin,start});
+                if(span.end>end)spans.push_back({end,span.end});
+            }
+        }
+        rendered.literal_spans=std::move(spans);
+    }
     result.token_ids = impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
     check_preparation_control(control, "tokenization");
+    if(!result.image_rgb.empty()){
+        auto& ids=result.token_ids;
+        auto pos=std::find(ids.begin(),ids.end(),248056);
+        if(pos==ids.end() || pos==ids.begin() || pos+1==ids.end() || pos[-1]!=248053 || pos[1]!=248054 ||
+           std::count(ids.begin(),ids.end(),248056)!=1)
+            throw RequestError(RequestErrorKind::InvalidRequest,"image placeholder tokenization failed");
+        result.image_start=int(pos-ids.begin());
+        ids.insert(pos,result.image_h*result.image_w-1,248056);
+    }
     if (result.token_ids.size() > impl_->max_context) {
         throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
     }

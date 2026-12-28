@@ -1,4 +1,5 @@
 #include "model/runtime.h"
+#include "../../vision/bridge.h"
 
 #include "core/device.h"
 #include "core/model_dims.h"
@@ -370,6 +371,9 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.ple_prev2     = history_.prev2;
 
     forward_->embed(io, stream_);
+    const int first=std::max(p0,visual_start), last=std::min(p0+T,visual_start+visual_count);
+    if(first<last) vision::inject(w.X+(first-p0)*dims::kStreamHidden,
+        static_cast<char*>(visual_features.p)+(first-visual_start)*4096,last-first,stream_);
     if (hooks && hooks->after_layer) {
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         hooks->after_layer(-1, p0, T);

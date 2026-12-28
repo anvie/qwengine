@@ -13,6 +13,9 @@
 #include <cstdint>
 
 namespace qwengine::kernels {
+void set_grid_qk_norm_rope(int3 grid){
+    CUDA_CHECK(cudaMemcpyToSymbol(image_grid,&grid,sizeof(grid)));
+}
 namespace {
 
 constexpr int kHeadPairs   = qsa::kHeadDim / 2;

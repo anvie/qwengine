@@ -17,6 +17,9 @@
 #include <stdexcept>
 
 namespace qwengine::kernels {
+void set_grid_indexer(int3 grid){
+    CUDA_CHECK(cudaMemcpyToSymbol(image_grid,&grid,sizeof(grid)));
+}
 namespace {
 
 // ---------------------------------------------------------------------------------------------

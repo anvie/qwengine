@@ -1,6 +1,7 @@
 // Modified for qwengine from cinference:src/serve/openai_chat_request.cpp @ 383e5db. See NOTICE.
 // qwengine changes: text-only content (media parts rejected), prompt-cache hints ignored.
 #include "serve/openai_chat.h"
+#include "serve/image_decode.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -287,6 +288,11 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
                 bad_request("refusal content part must contain a string refusal", "messages");
             }
             parsed.text = part.at("refusal").get<std::string>();
+        } else if (type == "image_url" && std::getenv("QWE_VISION_HELPER")) {
+            if(turn.role!=ChatRole::User || !part.contains("image_url") || !part.at("image_url").is_object()
+               || !part.at("image_url").contains("url") || !part.at("image_url").at("url").is_string())
+                bad_request("expected user image_url.url", "messages");
+            parsed.text=part.at("image_url").at("url").get<std::string>();
         } else if (type == "image_url" || type == "video_url" || type == "input_audio") {
             bad_request("content type '" + type +
                             "' is not supported: qwengine serves Qwen4-35B-A3B text-only",
@@ -835,6 +841,14 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_tool_choice(body, output.generation);
     parse_parallel_tool_calls(body, output.generation);
     parse_messages(body, output.generation);
+    for(auto& turn:output.generation.messages)for(auto& part:turn.content){
+        if(part.type_raw!="image_url")continue;
+        if(!output.generation.image_rgb.empty())bad_request("only one image supported", "messages");
+        output.generation.image_rgb=decode_inline(part.text);
+        if(output.generation.image_rgb.empty())bad_request("expected valid inline PNG/JPEG (8 MiB encoded maximum)","messages");
+        part.text="<|vision_start|><|image_pad|><|vision_end|>";
+        part.type_raw="text";
+    }
     parse_stop(body, output.generation);
     parse_sampling(body, output.generation);
     parse_stream_options(body, output);

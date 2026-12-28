@@ -10,6 +10,13 @@
 
 #include "core/model_dims.h"
 #include "engine/session.h"
+#include "../../vision/bridge.h"
+#include "core/device.h"
+namespace qwengine::kernels {
+void set_grid_indexer(int3);
+void set_grid_kv_append(int3);
+void set_grid_qk_norm_rope(int3);
+}
 #include "engine/speculation.h"
 #include "model/runtime.h"
 #include "model/step_graph.h"
@@ -481,10 +488,30 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.seed              = rq.sampling.seed;
     runner_->set_sampling(sampling);
 
+    const auto& image=rq.prompt.image_rgb;
+    const bool visual=!image.empty();
+    // The worker is serialized. Reset constants before returning to a text-only sequence.
+    if(visual || rt_->visual_count){
+        CUDA_CHECK(cudaDeviceSynchronize());
+        sessions_->clear();seq_.clear();
+        rt_->visual_count=-1; // force reset even if loading throws
+        const int3 grid=visual ? make_int3(rq.prompt.image_start,rq.prompt.image_h,rq.prompt.image_w)
+                               : make_int3(0,0,0);
+        kernels::set_grid_indexer(grid);
+        kernels::set_grid_kv_append(grid);
+        kernels::set_grid_qk_norm_rope(grid);
+        rt_->visual_features=DeviceBuffer();
+        if(visual){
+            rt_->visual_features=DeviceBuffer(std::size_t(grid.y*grid.z)*4096);
+            vision::encode(options.model_dir.string(),image,rt_->visual_features.p);
+        }
+        rt_->visual_start=grid.x;
+        rt_->visual_count=grid.y*grid.z;
+    }
     // Session reuse.
     std::int32_t reused = 0;
     try {
-        if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
+        if (!visual && rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
             const std::size_t lcp = engine::common_prefix(seq_, prompt);
             reused                = sessions_->restore_best(*rt_, lcp, prompt.size());
         }
@@ -567,7 +594,7 @@ void Engine::Impl::process(RequestState& rq) {
         model::PrefillHooks hooks;
         hooks.after_chunk = [&](std::int32_t position) {
             if (position < n && position % engine::kSnapshotInterval == 0) {
-                sessions_->take(*rt_);
+                if(!visual) sessions_->take(*rt_);
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
@@ -587,7 +614,7 @@ void Engine::Impl::process(RequestState& rq) {
             return;
         }
         local_.computed_prefill_tokens += std::uint64_t(n - reused);
-        sessions_->take(*rt_);  // prompt end
+        if(!visual) sessions_->take(*rt_);  // prompt end
 
         model::StepResult step         = runner_->first_token(n);
         t_first                        = Clock::now();
@@ -727,7 +754,7 @@ void Engine::Impl::process(RequestState& rq) {
         result.timings.decode_seconds          = seconds_between(t_decode, t_end);
         result.timings.generation_wall_seconds = seconds_between(t_first, t_end);
         local_.decode_seconds += result.timings.decode_seconds;
-        sessions_->take(*rt_);  // generation end
+        if(!visual) sessions_->take(*rt_);  // generation end
     } catch (...) {
         seq_.clear();
         sessions_->clear();

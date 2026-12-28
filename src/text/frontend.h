@@ -39,6 +39,8 @@ struct PreparedText {
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;
     bool allow_prefix_reuse = true;
     PromptPreparationStats stats;
+    std::string image_rgb;
+    int image_start=0, image_h=0, image_w=0;
 };
 
 class Frontend {

@@ -32,6 +32,21 @@ def prepare(path, dest, budget):
 
 
 if __name__=='__main__':
+    import sys, io, base64, signal
+    if sys.argv[1:]==['--inline']:
+        signal.alarm(12)
+        try:
+            header,data=sys.stdin.buffer.read(8*1024*1024+1).split(b',',1)
+            expected={b'data:image/png;base64':'PNG',b'data:image/jpeg;base64':'JPEG'}[header]
+            with Image.open(io.BytesIO(base64.b64decode(data,validate=True)),formats=[expected]) as image:
+                if image.width*image.height>16000000 or getattr(image,'n_frames',1)!=1:
+                    raise ValueError('image size')
+                rgb=ImageOps.exif_transpose(image).convert('RGB')
+                img=rgb.resize(resize_grid(*rgb.size,1024**2),Image.Resampling.BICUBIC)
+                sys.stdout.buffer.write(struct.pack('<II',img.height//16,img.width//16)+img.tobytes())
+        except Exception:
+            sys.exit(1)
+        sys.exit(0)
     p=argparse.ArgumentParser()
     p.add_argument('image');p.add_argument('output')
     p.add_argument('--max-pixels',type=int,default=1024**2)

@@ -1,6 +1,7 @@
 # qwengine_model: config, safetensors weight loader, per-sequence state, workspace,
 # forward composition, CUDA step graphs, and ModelRuntime.
 set(QWENGINE_MODEL_SOURCES
+  ../../vision/encoder.cu
   config.cpp
   dflash_weights.cpp
   forward.cpp
@@ -16,3 +17,7 @@ add_library(qwengine_model STATIC ${QWENGINE_MODEL_SOURCES})
 qwengine_cuda_target(qwengine_model)
 qwengine_internal_includes(qwengine_model)
 target_link_libraries(qwengine_model PUBLIC qwengine_core qwengine_io qwengine_kernels spdlog::spdlog)
+
+target_compile_definitions(qwengine_model PRIVATE QWE_VISION_SERVER)
+target_include_directories(qwengine_model PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(qwengine_model PRIVATE CUDA::cublas)

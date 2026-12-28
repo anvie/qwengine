@@ -169,6 +169,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
 qwengine::PromptInput to_prompt_input(const GenerationRequest& request,
                                     const ResolvedPromptSemantics& semantics) {
     qwengine::PromptInput input;
+    input.image_rgb=request.image_rgb;
     input.messages.reserve(request.messages.size());
     for (std::size_t turn_index = 0; turn_index < request.messages.size(); ++turn_index) {
         const ChatTurn& turn = request.messages[turn_index];

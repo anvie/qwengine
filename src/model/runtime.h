@@ -57,6 +57,8 @@ struct PrefillHooks {
 
 class ModelRuntime {
 public:
+    DeviceBuffer visual_features;
+    int visual_start=0, visual_count=0;
     explicit ModelRuntime(const RuntimeOptions& options);
     ~ModelRuntime();
     ModelRuntime(const ModelRuntime&)            = delete;

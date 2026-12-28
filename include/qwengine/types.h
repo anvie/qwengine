@@ -323,6 +323,7 @@ struct PromptOptions {
 struct PromptInput {
     std::vector<ChatMessage> messages;
     PromptOptions options;
+    std::string image_rgb;
 };
 
 enum class RequestErrorKind : std::uint8_t {

@@ -109,6 +109,27 @@ struct Encoder {
   cu(cudaDeviceSynchronize());return att.p;
  }
 };
+#ifdef QWE_VISION_SERVER
+#include "bridge.h"
+#include <sstream>
+namespace qwengine::vision {
+void encode(const std::string& dir,const std::string& rgb,void* dst){
+ std::istringstream input(rgb);Image img(input);int n=img.h*img.w;
+ Weights weights(dir);Encoder model(weights,n);model.encode(img);
+ cu(cudaMemcpy(dst,model.merge(),size_t(n/4)*2048*sizeof(B),cudaMemcpyDeviceToDevice));
+}
+__global__ void scatter(float* X,const B* features){
+ int row=blockIdx.x;
+ for(int j=threadIdx.x;j<2048;j+=256){
+  float value=val(features[row*2048+j]);
+  for(int s=0;s<4;s++)X[(row*4+s)*2048+j]=value;
+ }
+}
+void inject(float* X,void* features,int rows,cudaStream_t stream){
+ scatter<<<rows,256,0,stream>>>(X,static_cast<B*>(features));cu(cudaGetLastError());
+}
+}
+#else
 void dump(const char* path,B* arr,size_t count){
  std::vector<B> host(count);cu(cudaMemcpy(host.data(),arr,count*2,cudaMemcpyDeviceToHost));
  for(auto b:host)check(std::isfinite(__bfloat162float(b)),"nonfinite result");
@@ -124,3 +145,4 @@ int main(int argc,char** argv)try{
  dump(argv[3],result,n/4*2048);if(argc==5)dump(argv[4],model.x.p,n*D);
  std::cout<<"grid="<<img.h<<"x"<<img.w<<" output="<<n/4<<"x2048 tensors="<<weights.data.size()<<" weights="<<weights.bytes<<" delta_MiB="<<(double(free)-after)/1048576<<" free_MiB="<<after/1048576<<'\n';
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+#endif
